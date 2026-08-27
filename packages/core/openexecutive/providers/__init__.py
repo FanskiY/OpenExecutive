@@ -6,6 +6,7 @@ backend is Anthropic itself; the layer exists so a Claude slug can be
 routed via OpenRouter (and non-Claude OpenRouter slugs can be selected
 per-agent) without rewriting every call site's Anthropic-shaped request.
 """
+from openexecutive.providers.agent_runtime_provider import AgentRuntimeProvider
 from openexecutive.providers.provider import LLMProvider
 from openexecutive.providers.registry import (
     ANTHROPIC_DIRECT_MODELS,
@@ -17,6 +18,7 @@ from openexecutive.providers.registry import (
 
 __all__ = [
     "ANTHROPIC_DIRECT_MODELS",
+    "AgentRuntimeProvider",
     "LLMProvider",
     "OPENROUTER_MODELS",
     "allowed_models",

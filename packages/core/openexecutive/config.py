@@ -36,6 +36,48 @@ class Settings(BaseSettings):
     # while this is unset.
     anthropic_api_key: str | None = Field(None, alias="ANTHROPIC_API_KEY")
 
+    # Agent-mediated runtime. When enabled, every LLM call goes through the
+    # workspace-scoped Agent endpoint; Agent owns the concrete claude-cli vs
+    # codex selection and provider OAuth. OpenExecutive stores only the
+    # revocable opaque workspace token.
+    agent_runtime_enabled: bool = Field(False, alias="AGENT_RUNTIME_ENABLED")
+    agent_runtime_base_url: str = Field(
+        "http://localhost:3001", alias="AGENT_RUNTIME_BASE_URL"
+    )
+    agent_runtime_token: str | None = Field(None, alias="AGENT_RUNTIME_TOKEN")
+    agent_runtime_timeout_s: float = Field(180.0, alias="AGENT_RUNTIME_TIMEOUT_S")
+
+    @field_validator("agent_runtime_base_url")
+    @classmethod
+    def _validate_agent_runtime_base_url(cls, value: str) -> str:
+        from urllib.parse import urlparse
+
+        normalized = value.strip().rstrip("/")
+        parsed = urlparse(normalized)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("AGENT_RUNTIME_BASE_URL must be an http(s) URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError(
+                "AGENT_RUNTIME_BASE_URL must not contain credentials, query, or fragment"
+            )
+        if parsed.scheme != "https" and parsed.hostname not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            raise ValueError(
+                "AGENT_RUNTIME_BASE_URL must use HTTPS outside local development"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_agent_runtime(self) -> "Settings":
+        if self.agent_runtime_enabled and not self.agent_runtime_token:
+            raise ValueError(
+                "AGENT_RUNTIME_ENABLED=true requires AGENT_RUNTIME_TOKEN"
+            )
+        return self
+
     default_model: str = Field("claude-sonnet-4-6", alias="DEFAULT_MODEL")
     deep_reasoning_model: str = Field("claude-opus-4-7", alias="DEEP_REASONING_MODEL")
     routing_model: str = Field("claude-haiku-4-5-20251001", alias="ROUTING_MODEL")
@@ -162,11 +204,13 @@ class Settings(BaseSettings):
         # At least one backend must be reachable, or every model call fails.
         if not (
             self.anthropic_api_key
+            or self.agent_runtime_enabled
             or self.openrouter_enabled
             or self.local_models_enabled
         ):
             raise ValueError(
-                "No LLM provider configured. Set ANTHROPIC_API_KEY, or enable "
+                "No LLM provider configured. Set ANTHROPIC_API_KEY, enable "
+                "Agent Runtime (AGENT_RUNTIME_ENABLED=true + AGENT_RUNTIME_TOKEN), or enable "
                 "OpenRouter (OPENROUTER_ENABLED=true + OPENROUTER_API_KEY), or "
                 "enable local models (LOCAL_MODELS_ENABLED=true + LOCAL_BASE_URL)."
             )

@@ -56,7 +56,7 @@ See [docs/architecture.md](docs/architecture.md) for the full design.
 
 | Layer | Choice |
 |---|---|
-| LLM backbone | Anthropic Claude API |
+| LLM backbone | Agent Runtime (selectable Claude CLI / Codex CLI), Anthropic API, OpenRouter, or local |
 | Default model | `claude-sonnet-4-6` (Executive + most specialists) |
 | Deep reasoning | `claude-opus-4-7` (CSO, CFO, GC, Board — with extended thinking) |
 | Backend | Python 3.11 + FastAPI |
@@ -265,14 +265,18 @@ The deployed UI is gated behind Google sign-in with an email allow-list, and the
 
 ## Configuration
 
-All settings via environment variables. Minimum required: `ANTHROPIC_API_KEY` —
-*unless* you configure a local or OpenRouter backend instead (see [Running on
-Local Models](#running-on-local-models)). At least one provider must be set or
-the app refuses to start.
+All settings use environment variables. Configure at least one backend:
+Anthropic, Agent Runtime, OpenRouter, or local models. In the corporate setup,
+Agent Runtime is preferred because the Agent Executive Workspace owns the
+provider/model choice and OAuth credentials.
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `ANTHROPIC_API_KEY` | Yes¹ | — | Anthropic API key |
+| `AGENT_RUNTIME_ENABLED` | No | `false` | Route every LLM call through the selected Agent Executive Workspace profile |
+| `AGENT_RUNTIME_BASE_URL` | No | `http://localhost:3001` | Agent backend URL |
+| `AGENT_RUNTIME_TOKEN` | Yes² | — | Revocable workspace token returned once by Agent |
+| `AGENT_RUNTIME_TIMEOUT_S` | No | `180` | Per-call Agent Runtime timeout |
 | `DEFAULT_MODEL` | No | `claude-sonnet-4-6` | Executive + most specialists |
 | `DEEP_REASONING_MODEL` | No | `claude-opus-4-7` | CSO, CFO, GC, Board |
 | `VECTOR_STORE_PATH` | No | `./chroma_db` | ChromaDB directory |
@@ -309,7 +313,11 @@ See [.env.example](.env.example) for the full list.
 
 > ¹ `ANTHROPIC_API_KEY` is required only when you serve Claude models directly.
 > It can be omitted entirely if you run on local models (`LOCAL_MODELS_ENABLED`)
-> or route through OpenRouter (`OPENROUTER_ENABLED`).
+> route through OpenRouter (`OPENROUTER_ENABLED`), or use Agent Runtime.
+>
+> ² `AGENT_RUNTIME_TOKEN` is required only when
+> `AGENT_RUNTIME_ENABLED=true`. OpenExecutive never receives the underlying
+> Claude/Codex OAuth material.
 
 ## Running on Local Models
 

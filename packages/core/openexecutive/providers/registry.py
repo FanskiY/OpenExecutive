@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from openexecutive.config import get_settings
+from openexecutive.providers.agent_runtime_provider import AgentRuntimeProvider
 from openexecutive.providers.anthropic_provider import AnthropicProvider
 from openexecutive.providers.feature_gate import FeatureSpec
 from openexecutive.providers.openai_compatible import OpenAICompatibleProvider
@@ -98,6 +99,14 @@ def allowed_models() -> list[str]:
     * Local models — when ``LOCAL_MODELS_ENABLED`` is on.
     """
     settings = get_settings()
+    if getattr(settings, "agent_runtime_enabled", False):
+        logical = [
+            getattr(settings, "default_model", ""),
+            getattr(settings, "deep_reasoning_model", ""),
+            getattr(settings, "routing_model", ""),
+            getattr(settings, "research_model", ""),
+        ]
+        return list(dict.fromkeys(model for model in logical if model))
     models: list[str] = []
     if getattr(settings, "anthropic_api_key", None) or settings.openrouter_enabled:
         models.extend(ANTHROPIC_DIRECT_MODELS)
@@ -128,6 +137,27 @@ def _is_claude(model: str) -> bool:
 _anthropic_provider: AnthropicProvider | None = None
 _openrouter_provider: OpenRouterProvider | None = None
 _local_provider: OpenAICompatibleProvider | None = None
+_agent_runtime_provider: AgentRuntimeProvider | None = None
+
+
+def _agent_runtime() -> AgentRuntimeProvider:
+    global _agent_runtime_provider
+    if _agent_runtime_provider is None:
+        settings = get_settings()
+        token = getattr(settings, "agent_runtime_token", None)
+        if not token:
+            raise HTTPException(
+                status_code=500,
+                detail="Agent Runtime is enabled but AGENT_RUNTIME_TOKEN is missing",
+            )
+        _agent_runtime_provider = AgentRuntimeProvider(
+            base_url=settings.agent_runtime_base_url,
+            token=token,
+            timeout_s=settings.agent_runtime_timeout_s,
+            fast_model=settings.routing_model,
+            deep_model=settings.deep_reasoning_model,
+        )
+    return _agent_runtime_provider
 
 
 def _anthropic() -> AnthropicProvider:
@@ -226,6 +256,8 @@ def get_provider(model: str) -> LLMProvider:
       is off, since we have no other backend that speaks those models.
     """
     settings = get_settings()
+    if getattr(settings, "agent_runtime_enabled", False):
+        return _agent_runtime()
     if _is_claude(model):
         if settings.openrouter_enabled:
             return _openrouter()
@@ -251,6 +283,8 @@ def get_provider(model: str) -> LLMProvider:
 def _reset_for_tests() -> None:
     """Drop cached provider singletons. Test-only — pytest fixtures call this."""
     global _anthropic_provider, _openrouter_provider, _local_provider
+    global _agent_runtime_provider
     _anthropic_provider = None
     _openrouter_provider = None
     _local_provider = None
+    _agent_runtime_provider = None

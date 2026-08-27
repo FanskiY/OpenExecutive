@@ -4,7 +4,10 @@
 
 Open Executive is a multi-agent AI system that acts as a single coherent virtual executive team. The user always interacts with one voice — the Executive — which internally routes to domain specialist agents, retrieves relevant knowledge, and synthesizes everything into one response. The internal agent architecture is never exposed.
 
-Built on the Anthropic Claude API with native tool use. No LangGraph, no CrewAI — just Python, FastAPI, and direct Anthropic SDK calls.
+The provider layer can use Anthropic directly or the Agent Runtime. In the
+corporate deployment, Agent Runtime resolves a workspace-owned
+`claude-cli | codex` profile, keeps OAuth credentials server-side, and exposes
+only an Anthropic-shaped response back to OpenExecutive.
 
 ---
 
@@ -41,7 +44,7 @@ openexecutive/
 
 | Layer | Choice | Reason |
 |---|---|---|
-| LLM backbone | Anthropic Claude API | Native tool use, prompt caching, streaming |
+| LLM backbone | Agent Runtime (Claude CLI / Codex CLI) or Anthropic API | Workspace policy, credential isolation, normalized tool use and streaming |
 | Default model | `claude-sonnet-4-6` | Best speed/quality ratio for most queries |
 | Deep reasoning | `claude-opus-4-7` | Strategy, finance, legal, board — high-stakes decisions |
 | Routing / extraction | `claude-haiku-4-5-20251001` | Intent routing and background memory extraction |
