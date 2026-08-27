@@ -130,7 +130,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       }
       return true;
     },
-    // Re-runs on every request gated by the middleware (see middleware.ts).
+    // Re-runs on every request gated by the proxy (see proxy.ts).
     // Without this, a user removed from the roster mid-session — or one
     // whose JWT predates the roster being installed — would keep coasting
     // until their JWT expires. Fail-open on roster-fetch errors (signal:

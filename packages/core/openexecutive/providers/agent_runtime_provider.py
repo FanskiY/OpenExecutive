@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+from jsonschema import ValidationError
+from jsonschema.validators import validator_for
 
 from openexecutive.providers.feature_gate import FeatureSpec, apply_feature_gates
 
@@ -23,6 +25,12 @@ _AGENT_RUNTIME_FEATURES = FeatureSpec(
     supports_web_search=False,
     supports_tool_use=True,
 )
+
+_TASK_CLASS_ALIASES = {
+    "agent:primary": "primary",
+    "agent:fast": "fast",
+    "agent:deep": "deep",
+}
 
 
 class AgentRuntimeProvider:
@@ -44,6 +52,9 @@ class AgentRuntimeProvider:
         )
 
     def _task_class(self, logical_model: str) -> str:
+        alias = _TASK_CLASS_ALIASES.get(logical_model)
+        if alias is not None:
+            return alias
         if logical_model and logical_model == self._deep_model:
             return "deep"
         if logical_model and logical_model == self._fast_model:
@@ -79,69 +90,119 @@ class AgentRuntimeProvider:
         return blocks
 
     @staticmethod
+    def _normalize_tool_choice(
+        tools: list[dict[str, Any]],
+        tool_choice: Any,
+    ) -> tuple[str, str | None]:
+        raw = AgentRuntimeProvider._jsonable(tool_choice)
+        if raw is None:
+            return "auto", None
+        if not isinstance(raw, dict):
+            raise ValueError("Agent Runtime requires an object tool_choice")
+        kind = str(raw.get("type") or "auto")
+        if kind in {"auto", "none"}:
+            return kind, None
+        if kind == "any":
+            if not tools:
+                raise ValueError("tool_choice=any requires at least one client tool")
+            return kind, None
+        if kind == "tool":
+            name = str(raw.get("name") or "")
+            available = {str(tool.get("name") or "") for tool in tools}
+            if not name or name not in available:
+                raise ValueError("tool_choice names an unavailable client tool")
+            return "tool", name
+        raise ValueError("Agent Runtime received an unsupported tool_choice")
+
+    @staticmethod
     def _tool_contract(
         tools: list[Any],
         tool_choice: Any,
-    ) -> tuple[dict[str, Any], str]:
+    ) -> tuple[dict[str, Any], str, tuple[str, str | None]]:
         normalized = [AgentRuntimeProvider._jsonable(tool) for tool in tools]
         for tool in normalized:
             if not isinstance(tool, dict) or not tool.get("name"):
                 raise ValueError("Agent Runtime requires client tool names")
             if str(tool.get("type", "")).startswith("web_search"):
                 raise ValueError("Agent Runtime does not expose provider server tools")
+        policy = AgentRuntimeProvider._normalize_tool_choice(normalized, tool_choice)
         tool_branches = []
         for tool in normalized:
-            input_schema = tool.get("input_schema")
-            if not isinstance(input_schema, dict):
-                input_schema = {"type": "object"}
             tool_branches.append(
                 {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["type", "id", "name", "input"],
+                    "required": ["type", "id", "name", "input_json"],
                     "properties": {
-                        "type": {"const": "tool_use"},
+                        "type": {"type": "string", "const": "tool_use"},
                         "id": {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 128,
                         },
-                        "name": {"const": str(tool["name"])},
-                        "input": input_schema,
+                        "name": {
+                            "type": "string",
+                            "const": str(tool["name"]),
+                        },
+                        "input_json": {
+                            "type": "string",
+                            "maxLength": 262144,
+                        },
                     },
                 }
             )
+        text_branch: dict[str, Any] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["type", "text"],
+            "properties": {
+                "type": {"type": "string", "const": "text"},
+                "text": {"type": "string", "maxLength": 65536},
+            },
+        }
+        selected_tool_branches = (
+            [
+                branch
+                for branch in tool_branches
+                if branch["properties"]["name"]["const"] == policy[1]
+            ]
+            if policy[0] == "tool"
+            else tool_branches
+        )
+        content_branches = (
+            [text_branch]
+            if policy[0] == "none"
+            else selected_tool_branches
+            if policy[0] in {"any", "tool"}
+            else [text_branch, *selected_tool_branches]
+        )
+        stop_reason_schema: dict[str, Any] = (
+            {"type": "string", "const": "end_turn"}
+            if policy[0] == "none"
+            else {"type": "string", "const": "tool_use"}
+            if policy[0] in {"any", "tool"}
+            else {"type": "string", "enum": ["end_turn", "tool_use"]}
+        )
         schema: dict[str, Any] = {
             "type": "object",
             "additionalProperties": False,
             "required": ["stop_reason", "content"],
             "properties": {
-                "stop_reason": {"type": "string", "enum": ["end_turn", "tool_use"]},
+                "stop_reason": stop_reason_schema,
                 "content": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 16,
-                    "items": {
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "additionalProperties": False,
-                                "required": ["type", "text"],
-                                "properties": {
-                                    "type": {"const": "text"},
-                                    "text": {"type": "string", "maxLength": 65536},
-                                },
-                            },
-                            *tool_branches,
-                        ]
-                    },
+                    "items": {"anyOf": content_branches},
                 },
             },
         }
         instruction = (
             "Client-tool protocol: return only the JSON object required by the "
-            "response schema. Use stop_reason=tool_use and a tool_use block when "
-            "a client tool must run; otherwise use stop_reason=end_turn and text. "
+            "response schema. The response schema enforces tool_choice; never "
+            "substitute a different tool or an end_turn when a tool is required. "
+            "For every tool_use, input_json must be a compact JSON-encoded object "
+            "that validates against that tool's input_schema. "
             "Available client tools and their input schemas: "
             + json.dumps(
                 {"tools": normalized, "tool_choice": AgentRuntimeProvider._jsonable(tool_choice)},
@@ -149,13 +210,15 @@ class AgentRuntimeProvider:
                 separators=(",", ":"),
             )
         )
-        return schema, instruction
+        return schema, instruction, policy
 
     @staticmethod
     def _message_from_response(
         payload: dict[str, Any],
         logical_model: str,
         allowed_tool_names: set[str] | None = None,
+        tool_policy: tuple[str, str | None] = ("auto", None),
+        tool_input_schemas: dict[str, dict[str, Any]] | None = None,
     ) -> Any:
         structured = payload.get("structured_output")
         raw_blocks: list[dict[str, Any]]
@@ -183,11 +246,31 @@ class AgentRuntimeProvider:
             if raw.get("type") == "tool_use":
                 name = str(raw.get("name", ""))
                 tool_id = str(raw.get("id", ""))
-                tool_input = raw.get("input")
+                encoded_input = raw.get("input_json")
+                if encoded_input is not None:
+                    if not isinstance(encoded_input, str) or len(encoded_input) > 262144:
+                        raise ValueError("Agent Runtime returned invalid tool input JSON")
+                    try:
+                        tool_input = json.loads(encoded_input)
+                    except (TypeError, json.JSONDecodeError) as exc:
+                        raise ValueError(
+                            "Agent Runtime returned invalid tool input JSON"
+                        ) from exc
+                else:
+                    # Accept the pre-v1.1 internal shape during rolling upgrades.
+                    tool_input = raw.get("input")
                 if not name or not tool_id or not isinstance(tool_input, dict):
                     raise ValueError("Agent Runtime returned an invalid tool_use block")
                 if not allowed_tool_names or name not in allowed_tool_names:
                     raise ValueError("Agent Runtime returned an unrequested tool")
+                input_schema = (tool_input_schemas or {}).get(name)
+                if input_schema is not None:
+                    try:
+                        validator_for(input_schema)(input_schema).validate(tool_input)
+                    except ValidationError as exc:
+                        raise ValueError(
+                            "Agent Runtime returned tool input outside its schema"
+                        ) from exc
                 has_tool = True
                 blocks.append(
                     SimpleNamespace(
@@ -200,6 +283,20 @@ class AgentRuntimeProvider:
                 continue
             raise ValueError("Agent Runtime returned an unsupported content block")
 
+        if stop_reason not in {"end_turn", "tool_use"}:
+            raise ValueError("Agent Runtime returned an invalid stop_reason")
+        if has_tool != (stop_reason == "tool_use"):
+            raise ValueError("Agent Runtime returned inconsistent tool stop state")
+        if tool_policy[0] == "none" and has_tool:
+            raise ValueError("Agent Runtime violated tool_choice=none")
+        if tool_policy[0] in {"any", "tool"} and not has_tool:
+            raise ValueError("Agent Runtime omitted a required client tool")
+        if tool_policy[0] == "tool" and any(
+            block.type == "tool_use" and block.name != tool_policy[1]
+            for block in blocks
+        ):
+            raise ValueError("Agent Runtime returned a tool other than tool_choice")
+
         usage = payload.get("usage") or {}
         return SimpleNamespace(
             id=str(payload.get("run_id") or "agent-runtime"),
@@ -207,7 +304,7 @@ class AgentRuntimeProvider:
             role="assistant",
             model=logical_model,
             content=blocks,
-            stop_reason="tool_use" if has_tool else stop_reason,
+            stop_reason=stop_reason,
             stop_sequence=None,
             usage=SimpleNamespace(
                 input_tokens=int(usage.get("input_tokens") or 0),
@@ -235,10 +332,22 @@ class AgentRuntimeProvider:
             for tool in tools
             if isinstance(tool, dict) and tool.get("name")
         }
+        tool_input_schemas = {
+            str(tool["name"]): (
+                tool["input_schema"]
+                if isinstance(tool.get("input_schema"), dict)
+                else {"type": "object"}
+            )
+            for tool in tools
+            if isinstance(tool, dict) and tool.get("name")
+        }
         tool_choice = kwargs.pop("tool_choice", None)
         response_schema = None
+        tool_policy = self._normalize_tool_choice(tools, tool_choice)
         if tools:
-            response_schema, instruction = self._tool_contract(tools, tool_choice)
+            response_schema, instruction, tool_policy = self._tool_contract(
+                tools, tool_choice
+            )
             system.append({"type": "text", "text": instruction})
 
         body: dict[str, Any] = {
@@ -261,6 +370,8 @@ class AgentRuntimeProvider:
             response.json(),
             logical_model,
             allowed_tool_names,
+            tool_policy,
+            tool_input_schemas,
         )
 
     def messages_stream(self, **kwargs: Any) -> _BufferedAgentRuntimeStream:

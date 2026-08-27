@@ -76,6 +76,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AGENT_RUNTIME_ENABLED=true requires AGENT_RUNTIME_TOKEN"
             )
+        if self.agent_runtime_enabled:
+            # Concrete models belong to the Agent workspace profile. Stable
+            # logical aliases keep task classes distinct even when the profile
+            # intentionally points primary/fast/deep at the same model.
+            if "default_model" not in self.model_fields_set:
+                self.default_model = "agent:primary"
+            if "routing_model" not in self.model_fields_set:
+                self.routing_model = "agent:fast"
+            if "deep_reasoning_model" not in self.model_fields_set:
+                self.deep_reasoning_model = "agent:deep"
+            if "research_model" not in self.model_fields_set:
+                self.research_model = "agent:primary"
         return self
 
     default_model: str = Field("claude-sonnet-4-6", alias="DEFAULT_MODEL")

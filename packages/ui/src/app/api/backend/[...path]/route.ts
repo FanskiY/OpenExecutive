@@ -16,7 +16,7 @@ const BACKEND_BASE = process.env.BACKEND_BASE_URL ?? "http://localhost:8000";
 const BACKEND_SHARED_SECRET = process.env.BACKEND_SHARED_SECRET ?? "";
 
 async function proxy(req: NextRequest, params: { path: string[] }): Promise<Response> {
-  // Belt-and-suspenders: middleware should have already rejected unauthenticated
+  // Belt-and-suspenders: proxy should have already rejected unauthenticated
   // traffic, but check here too so a stray client can't reach the backend.
   const session = await auth();
   if (!session?.user) {

@@ -39,6 +39,37 @@ async def _provider_with_handler(handler: Any) -> AgentRuntimeProvider:
     return provider
 
 
+def _lookup_tool() -> dict[str, Any]:
+    return {
+        "name": "lookup_metric",
+        "description": "Read an authorized business metric",
+        "input_schema": {
+            "type": "object",
+            "properties": {"metric": {"type": "string"}},
+            "required": ["metric"],
+        },
+    }
+
+
+def test_explicit_task_aliases_do_not_collide_when_legacy_models_match() -> None:
+    provider = AgentRuntimeProvider(
+        base_url="https://agent.internal",
+        token="oert_test-token",
+        fast_model="same-model",
+        deep_model="same-model",
+    )
+    try:
+        assert provider._task_class("agent:primary") == "primary"
+        assert provider._task_class("agent:fast") == "fast"
+        assert provider._task_class("agent:deep") == "deep"
+        # Explicitly configured legacy values remain accepted.
+        assert provider._task_class("same-model") == "deep"
+    finally:
+        import asyncio
+
+        asyncio.run(provider.aclose())
+
+
 @pytest.mark.asyncio
 async def test_create_sends_logical_task_not_provider_or_concrete_model() -> None:
     captured: dict[str, Any] = {}
@@ -78,7 +109,7 @@ async def test_client_tools_become_bounded_schema_and_anthropic_tool_blocks() ->
                 "type": "tool_use",
                 "id": "toolu_1",
                 "name": "lookup_metric",
-                "input": {"metric": "revenue"},
+                "input_json": '{"metric":"revenue"}',
             }
         ],
     }
@@ -92,15 +123,7 @@ async def test_client_tools_become_bounded_schema_and_anthropic_tool_blocks() ->
         message = await provider.messages_create(
             model="logical-fast",
             messages=[{"role": "user", "content": "Check revenue"}],
-            tools=[{
-                "name": "lookup_metric",
-                "description": "Read an authorized business metric",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"metric": {"type": "string"}},
-                    "required": ["metric"],
-                },
-            }, {
+            tools=[_lookup_tool(), {
                 "type": "web_search_20250305",
                 "name": "web_search",
             }],
@@ -112,12 +135,164 @@ async def test_client_tools_become_bounded_schema_and_anthropic_tool_blocks() ->
     assert captured["body"]["task_class"] == "fast"
     assert captured["body"]["response_schema"]["additionalProperties"] is False
     assert "required" in json.dumps(captured["body"]["response_schema"])
-    assert "metric" in json.dumps(captured["body"]["response_schema"])
+    assert "input_json" in json.dumps(captured["body"]["response_schema"])
+    assert '"properties": {"metric":' not in json.dumps(
+        captured["body"]["response_schema"]
+    )
     assert "lookup_metric" in json.dumps(captured["body"]["system"])
     assert "web_search_20250305" not in json.dumps(captured["body"]["system"])
     assert message.stop_reason == "tool_use"
     assert message.content[0].type == "tool_use"
     assert message.content[0].input == {"metric": "revenue"}
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_is_enforced_in_schema_and_response() -> None:
+    captured: dict[str, Any] = {}
+    structured = {
+        "stop_reason": "tool_use",
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "lookup_metric",
+            "input_json": '{"metric":"revenue"}',
+        }],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json=_runtime_payload(structured=structured))
+
+    provider = await _provider_with_handler(handler)
+    try:
+        message = await provider.messages_create(
+            model="agent:fast",
+            messages=[{"role": "user", "content": "Check revenue"}],
+            tools=[_lookup_tool(), {
+                "name": "lookup_customer",
+                "input_schema": {"type": "object"},
+            }],
+            tool_choice={"type": "tool", "name": "lookup_metric"},
+        )
+    finally:
+        await provider.aclose()
+
+    encoded = json.dumps(captured["body"]["response_schema"])
+    assert '"const": "tool_use"' in encoded
+    assert "lookup_metric" in encoded
+    assert "lookup_customer" not in encoded
+    assert '"const": "text"' not in encoded
+    assert "contains" not in encoded
+    assert '"if"' not in encoded
+    assert message.stop_reason == "tool_use"
+
+
+def test_tool_contract_uses_codex_strict_schema_subset() -> None:
+    schema, _instruction, _policy = AgentRuntimeProvider._tool_contract(
+        [_lookup_tool(), {"name": "empty", "input_schema": {"type": "object"}}],
+        {"type": "auto"},
+    )
+    stack: list[Any] = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        assert "oneOf" not in node
+        if "const" in node:
+            assert "type" in node
+        if node.get("type") == "object":
+            assert node.get("additionalProperties") is False
+            assert set(node.get("properties", {})) == set(node.get("required", []))
+        stack.extend(node.values())
+
+
+@pytest.mark.asyncio
+async def test_tool_input_json_must_match_the_original_schema() -> None:
+    structured = {
+        "stop_reason": "tool_use",
+        "content": [{
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "lookup_metric",
+            "input_json": '{"not_metric":"revenue"}',
+        }],
+    }
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_runtime_payload(structured=structured))
+
+    provider = await _provider_with_handler(handler)
+    try:
+        with pytest.raises(ValueError, match="outside its schema"):
+            await provider.messages_create(
+                model="agent:primary",
+                messages=[{"role": "user", "content": "Check revenue"}],
+                tools=[_lookup_tool()],
+                tool_choice={"type": "any"},
+            )
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("choice", "structured", "match"),
+    [
+        (
+            {"type": "any"},
+            {"stop_reason": "end_turn", "content": [{"type": "text", "text": "no"}]},
+            "required client tool",
+        ),
+        (
+            {"type": "none"},
+            {
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup_metric",
+                    "input": {"metric": "revenue"},
+                }],
+            },
+            "tool_choice=none",
+        ),
+        (
+            {"type": "auto"},
+            {
+                "stop_reason": "end_turn",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup_metric",
+                    "input": {"metric": "revenue"},
+                }],
+            },
+            "inconsistent tool stop state",
+        ),
+    ],
+)
+async def test_tool_choice_violations_are_rejected(
+    choice: dict[str, Any],
+    structured: dict[str, Any],
+    match: str,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_runtime_payload(structured=structured))
+
+    provider = await _provider_with_handler(handler)
+    try:
+        with pytest.raises(ValueError, match=match):
+            await provider.messages_create(
+                model="agent:primary",
+                messages=[{"role": "user", "content": "hello"}],
+                tools=[_lookup_tool()],
+                tool_choice=choice,
+            )
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,8 @@
 import { auth } from "@/auth";
 
 // Gate every page + non-auth API route. `auth` from NextAuth v5 wraps a
-// handler that injects req.auth; here we use it directly as middleware, which
-// makes unauthenticated requests redirect to the configured sign-in page.
+// handler that injects req.auth; here we use it directly as the Next.js proxy,
+// which makes unauthenticated requests redirect to the configured sign-in page.
 export default auth((req) => {
   if (req.auth) return;
 

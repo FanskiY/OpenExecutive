@@ -319,6 +319,21 @@ See [.env.example](.env.example) for the full list.
 > `AGENT_RUNTIME_ENABLED=true`. OpenExecutive never receives the underlying
 > Claude/Codex OAuth material.
 
+### Run through Agent (Claude subscription or Codex subscription)
+
+1. In Agent open **OpenExecutive**, create a workspace, select `Claude CLI`
+   or `Codex CLI`, and save primary/fast/deep models.
+2. Create a runtime token and copy the generated environment block. The token
+   is shown once; Agent stores only its SHA-256 digest.
+3. Put that block in the OpenExecutive `.env`, then run the normal API and UI
+   development commands. Use the stable `agent:primary`, `agent:fast`, and
+   `agent:deep` aliases—Agent, not OpenExecutive, owns concrete model names.
+
+Agent Runtime v1 is synchronous. OpenExecutive exposes its existing buffered
+Anthropic-compatible stream adapter, so the UI remains functional but does not
+claim token-level streaming. The runtime is opt-in; when disabled, direct
+Anthropic/OpenRouter/local routing is unchanged.
+
 ## Running on Local Models
 
 Open Executive can run against any **OpenAI-compatible** local server — Ollama,

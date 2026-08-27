@@ -30,7 +30,7 @@ export default function UserBadge({ variant = "compact" }: UserBadgeProps) {
 
   const user = session?.user;
   if (!user?.email) {
-    return null; // shouldn't happen post-middleware, but fail quiet
+    return null; // shouldn't happen post-proxy, but fail quiet
   }
 
   const name = user.name || user.email;
